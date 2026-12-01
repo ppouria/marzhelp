@@ -1180,31 +1180,26 @@ function handleCallbackQuery($callback_query) {
             )
         ]);
     }
-        if ($data === 'manage_admins') {
-        global $marzbanAdminUsername; 
-        if (in_array($userId, $allowedUsers)) {
-            $adminsResult = $marzbanConn->query("SELECT id, username FROM admins");
+    if ($data === 'manage_admins' || preg_match('/^manage_admins:page:(\d+)$/D', $data, $matches)) {
+        global $marzbanAdminUsername;
+
+        $page = (int)($matches[1] ?? 1);
+        $canManageAdmins = in_array($userId, $allowedUsers);
+        $adminsSql = 'SELECT id, username FROM admins';
+        if ($canManageAdmins) {
+            $adminsResult = $marzbanConn->query($adminsSql . ' ORDER BY id');
         } else {
-            $stmt = $marzbanConn->prepare("SELECT id, username FROM admins WHERE telegram_id = ?");
+            $stmt = $marzbanConn->prepare($adminsSql . ' WHERE telegram_id = ? ORDER BY id');
             $stmt->bind_param("i", $userId);
             $stmt->execute();
             $adminsResult = $stmt->get_result();
+            $stmt->close();
         }
 
         $admins = [];
         while ($row = $adminsResult->fetch_assoc()) {
-            if ($row['username'] === $marzbanAdminUsername) {
-                continue;
-            }
-            $adminInfo = getAdminInfo($row['id']);
-            if ($adminInfo) {
-                $remainingTraffic = $adminInfo['remainingTraffic'] === '♾️' ? 'نامحدود' : number_format($adminInfo['remainingTraffic'], 2) . ' گیگ';
-                $daysLeft = $adminInfo['daysLeft'] === '♾️' ? 'نامحدود' : $adminInfo['daysLeft'] . ' روز';
-                $admins[] = [
-                    ['text' => $daysLeft, 'callback_data' => 'select_admin:' . $row['id']],
-                    ['text' => $remainingTraffic, 'callback_data' => 'select_admin:' . $row['id']],
-                    ['text' => $row['username'], 'callback_data' => 'select_admin:' . $row['id']]
-                ];
+            if ($row['username'] !== $marzbanAdminUsername) {
+                $admins[] = $row;
             }
         }
 
@@ -1226,29 +1221,64 @@ function handleCallbackQuery($callback_query) {
                 'chat_id' => $chatId,
                 'message_id' => $messageId,
                 'text' => $lang['no_admins'],
-                'reply_markup' => $keyboard
+                'reply_markup' => json_encode($keyboard)
             ]);
             return;
         }
 
+        $perPage = 30;
+        $totalPages = (int)ceil(count($admins) / $perPage);
+        $page = max(1, min($page, $totalPages));
+        $pageAdmins = array_slice($admins, ($page - 1) * $perPage, $perPage);
+
         $keyboard = [
             'inline_keyboard' => [
                 [
-                    ['text' => 'زمان باقی‌مانده', 'callback_data' => 'noop'],
-                    ['text' => 'حجم باقی‌مانده', 'callback_data' => 'noop'],
-                    ['text' => 'یوزرنیم', 'callback_data' => 'noop']
+                    ['text' => $lang['remaining_time_header'], 'callback_data' => 'noop'],
+                    ['text' => $lang['remaining_traffic_header'], 'callback_data' => 'noop'],
+                    ['text' => $lang['username'], 'callback_data' => 'noop']
                 ]
             ]
         ];
 
-        $keyboard['inline_keyboard'] = array_merge($keyboard['inline_keyboard'], $admins);
+        foreach ($pageAdmins as $row) {
+            $adminInfo = getAdminInfo($row['id']);
+            if (!$adminInfo) {
+                continue;
+            }
 
-        if (in_array($userId, $allowedUsers)) {
+            $remainingTraffic = is_numeric($adminInfo['remainingTraffic'])
+                ? number_format($adminInfo['remainingTraffic'], 2) . ' ' . $lang['createAdmin_traffic_gb']
+                : $lang['unlimited'];
+            $daysLeft = is_numeric($adminInfo['daysLeft'])
+                ? $adminInfo['daysLeft'] . ' ' . $lang['days']
+                : $lang['unlimited'];
+            $callback = 'select_admin:' . $row['id'];
+            $keyboard['inline_keyboard'][] = [
+                ['text' => $daysLeft, 'callback_data' => $callback],
+                ['text' => $remainingTraffic, 'callback_data' => $callback],
+                ['text' => $row['username'], 'callback_data' => $callback]
+            ];
+        }
+
+        $paginationButtons = [];
+        if ($page > 1) {
+            $paginationButtons[] = ['text' => $lang['previous_page'], 'callback_data' => 'manage_admins:page:' . ($page - 1)];
+        }
+        if ($page < $totalPages) {
+            $paginationButtons[] = ['text' => $lang['next_page'], 'callback_data' => 'manage_admins:page:' . ($page + 1)];
+        }
+        if ($paginationButtons) {
+            $keyboard['inline_keyboard'][] = $paginationButtons;
+        }
+
+        if ($canManageAdmins) {
             $keyboard['inline_keyboard'][] = [
                 ['text' => $lang['add_admin'], 'callback_data' => 'add_admin'],
                 ['text' => $lang['delete_admin'], 'callback_data' => 'delete_admin']
             ];
         }
+
         $keyboard['inline_keyboard'][] = [
             ['text' => $lang['back'], 'callback_data' => 'back_to_main']
         ];
@@ -1258,12 +1288,14 @@ function handleCallbackQuery($callback_query) {
         sendRequest('editMessageText', [
             'chat_id' => $chatId,
             'message_id' => $messageId,
-            'text' => $lang['select_admin_prompt'],
+            'text' => $totalPages > 1
+                ? sprintf($lang['select_admin_page_prompt'], $page, $totalPages)
+                : $lang['select_admin_prompt'],
             'parse_mode' => 'Markdown',
             'reply_markup' => json_encode($keyboard)
         ]);
         return;
-    }        
+    }
     if ($data === 'delete_admin') {
         $adminsResult = $marzbanConn->query("SELECT id, username FROM admins");
         $admins = [];
